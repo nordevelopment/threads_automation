@@ -1,0 +1,20 @@
+[Unit]
+Description=Threads Auto-Reply Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/threads_automation
+EnvironmentFile=/opt/threads_automation/.env
+ExecStart=/opt/threads_automation/.venv/bin/threads-bot daemon
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
