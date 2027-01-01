@@ -9,6 +9,7 @@ from threads_bot.config import Settings
 from threads_bot.content_loader import archive_draft_file, detect_text_language, load_topics
 from threads_bot.llm_client import OpenRouterClient
 from threads_bot.models import (
+    GeneratedPost,
     PostAngle,
     PostKind,
     ScheduledPostRecord,
@@ -17,6 +18,7 @@ from threads_bot.models import (
     TopicDraft,
 )
 from threads_bot.storage import Storage
+from threads_bot.text_utils import sanitize_reply_text, truncate_for_threads
 
 logger = logging.getLogger(__name__)
 
@@ -277,6 +279,164 @@ class ContentPlanner:
         self.render_queue_preview()
         return created
 
+    def find_next_available_slot(
+        self,
+        *,
+        prefer_tomorrow: bool = False,
+        now_utc: datetime | None = None,
+        max_days_ahead: int = 14,
+    ) -> datetime:
+        """Find the earliest free posting slot starting today or tomorrow."""
+        tz = self._settings.zoneinfo()
+        now = now_utc or datetime.now(UTC)
+        today_local = now.astimezone(tz).date()
+        start_offset = 1 if prefer_tomorrow else 0
+
+        active_posts = self._storage.list_scheduled_posts(
+            statuses=_ACTIVE_DAY_STATUSES,
+            limit=300,
+        )
+
+        for offset in range(start_offset, start_offset + max_days_ahead + 1):
+            candidate_date = today_local + timedelta(days=offset)
+            day_start_utc = datetime(
+                candidate_date.year,
+                candidate_date.month,
+                candidate_date.day,
+                0,
+                0,
+                tzinfo=tz,
+            ).astimezone(UTC)
+            day_end_utc = (
+                datetime(
+                    candidate_date.year,
+                    candidate_date.month,
+                    candidate_date.day,
+                    0,
+                    0,
+                    tzinfo=tz,
+                )
+                + timedelta(days=1)
+            ).astimezone(UTC)
+
+            existing_day = [
+                rec for rec in active_posts if day_start_utc <= rec.scheduled_at < day_end_utc
+            ]
+            if len(existing_day) >= self._settings.max_posts_per_day:
+                continue
+
+            slots = compute_schedule_slots(
+                target_date=candidate_date,
+                count=1,
+                settings=self._settings,
+                existing_times_utc=[r.scheduled_at for r in existing_day],
+                now_utc=now,
+            )
+            if slots:
+                return slots[0]
+
+        msg = f"No free posting slots available in the next {max_days_ahead} days"
+        raise ValueError(msg)
+
+    def schedule_single_post(
+        self,
+        *,
+        parts: list[str],
+        source_type: str,
+        source_ref: str,
+        source_text: str,
+        topic_slug: str = "telegram_inbox",
+        angle: str = PostAngle.SHORT_INSIGHT.value,
+        language: str | None = None,
+        prefer_tomorrow: bool = False,
+        scheduled_at_override: datetime | None = None,
+    ) -> ScheduledPostRecord:
+        """Normalize and schedule a single post or thread into the next available slot."""
+        normalized_parts = [
+            truncate_for_threads(sanitize_reply_text(part)) for part in parts[:3]
+        ]
+        normalized_parts = [part for part in normalized_parts if part]
+        if not normalized_parts:
+            raise ValueError("Post text is empty after normalization")
+
+        scheduled_at = scheduled_at_override or self.find_next_available_slot(
+            prefer_tomorrow=prefer_tomorrow
+        )
+        kind = PostKind.THREAD if len(normalized_parts) > 1 else PostKind.SINGLE
+        resolved_lang = (
+            language
+            if language in {"ru", "en"}
+            else detect_text_language(normalized_parts[0])
+        )
+        record = self._storage.create_scheduled_post(
+            topic_slug=topic_slug,
+            source_type=source_type,
+            source_ref=source_ref,
+            source_hash=None,
+            source_text=source_text,
+            kind=kind,
+            angle=angle,
+            language=resolved_lang,
+            parts=normalized_parts,
+            scheduled_at=scheduled_at,
+        )
+        self.render_queue_preview()
+        return record
+
+    async def rewrite_inbox_text(
+        self,
+        *,
+        raw_text: str,
+        topic_slug: str = "telegram_inbox",
+        previous_angle: str | None = None,
+        extra_hint: str | None = None,
+    ) -> GeneratedPost:
+        """Polish a raw Telegram draft into a Threads-ready post or mini-thread via LLM."""
+        cleaned = raw_text.strip()
+        if not cleaned:
+            raise ValueError("Draft text is empty")
+
+        categories = {c.slug: c for c in load_topics(self._settings.content_dir)}
+        topic = categories.get(
+            topic_slug,
+            TopicCategory(
+                slug=topic_slug,
+                name="Заметки автора (@nordeveloper)",
+                description=(
+                    "Личные мысли, наблюдения, кейсы и вопросы автора про разработку, "
+                    "CRM, сайты, ИИ-автоматизацию и цифровые продукты."
+                ),
+            ),
+        )
+        draft = TopicDraft(
+            topic_slug=topic.slug,
+            file_path=self._settings.content_dir / f"{topic.slug}.txt",
+            relative_path="telegram_inbox",
+            title="telegram_draft",
+            content=cleaned,
+            content_hash="",
+        )
+        candidates = [a for a in PostAngle if a.value != previous_angle]
+        angle = random.choice(candidates) if candidates else PostAngle.SHORT_INSIGHT
+        language = detect_text_language(cleaned)
+        kind = (
+            PostKind.THREAD
+            if ("---PART---" in cleaned or len(cleaned) > 380)
+            else PostKind.SINGLE
+        )
+        recent_texts = self._storage.list_recent_post_texts(
+            limit=self._settings.recent_posts_memory_limit
+        )
+        return await self._llm.generate_post(
+            topic=topic,
+            draft=draft,
+            kind=kind,
+            angle=angle,
+            language=language,
+            recent_posts=recent_texts,
+            extra_hint=extra_hint,
+        )
+
     async def regenerate_post(
         self,
         post_id: int,
@@ -331,7 +491,7 @@ class ContentPlanner:
         return updated
 
     def _recover_draft(self, record: ScheduledPostRecord) -> TopicDraft | None:
-        if record.source_type not in {"draft", "ready"}:
+        if record.source_type not in {"draft", "ready", "telegram_ready", "telegram_ai"}:
             return None
         text = record.source_text
         candidate_path: Path | None = None

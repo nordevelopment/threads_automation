@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import getpass
 import logging
 import signal
@@ -16,6 +17,8 @@ from threads_bot.models import ScheduledPostStatus
 from threads_bot.planner import ContentPlanner
 from threads_bot.publisher import PostPublisher
 from threads_bot.storage import Storage
+from threads_bot.telegram_client import TelegramBotClient
+from threads_bot.telegram_inbox import TelegramInboxRunner
 from threads_bot.threads_client import ThreadsAuthError, ThreadsClient
 from threads_bot.token_manager import TokenManager
 from threads_bot.worker import ThreadsReplyWorker
@@ -334,7 +337,8 @@ async def _maybe_auto_plan_today(
 
 async def _cmd_run(settings: Settings, *, daemon: bool, dry_run_override: bool | None) -> int:
     storage = Storage(settings.database_path)
-    need_post_prompt = settings.auto_plan_daily
+    tg_enabled = daemon and settings.telegram_enabled()
+    need_post_prompt = settings.auto_plan_daily or tg_enabled
     async with (
         ThreadsClient(
             api_base_url=settings.normalized_threads_api_url(),
@@ -368,6 +372,7 @@ async def _cmd_run(settings: Settings, *, daemon: bool, dry_run_override: bool |
             return 0
 
         stop_event = asyncio.Event()
+        publish_lock = asyncio.Lock()
         loop = asyncio.get_running_loop()
 
         def _handle_stop(*_: object) -> None:
@@ -379,36 +384,71 @@ async def _cmd_run(settings: Settings, *, daemon: bool, dry_run_override: bool |
             except NotImplementedError:
                 signal.signal(sig, _handle_stop)
 
+        tg_client: TelegramBotClient | None = None
+        tg_task: asyncio.Task[None] | None = None
+        if tg_enabled and settings.telegram_bot_token is not None:
+            tg_client = TelegramBotClient(
+                bot_token=settings.telegram_bot_token.get_secret_value(),
+                api_base_url=settings.normalized_telegram_api_url(),
+            )
+            inbox = TelegramInboxRunner(
+                settings=settings,
+                storage=storage,
+                planner=planner,
+                publisher=publisher,
+                threads_client=threads,
+                token_manager=manager,
+                tg_client=tg_client,
+                publish_lock=publish_lock,
+                dry_run_override=dry_run_override,
+            )
+            tg_task = asyncio.create_task(inbox.run_forever(stop_event), name="telegram-inbox")
+
         interval = settings.poll_interval_seconds
         logger.info(
-            "Unified daemon started (interval=%ds, auto_reply=%s, auto_post=%s, auto_plan=%s)",
+            "Unified daemon started (interval=%ds, auto_reply=%s, auto_post=%s, "
+            "auto_plan=%s, telegram_inbox=%s)",
             interval,
             settings.enable_auto_reply,
             settings.enable_auto_post,
             settings.auto_plan_daily,
+            tg_enabled,
         )
-        while not stop_event.is_set():
-            try:
-                if settings.enable_auto_reply:
-                    await reply_worker.run_cycle(dry_run=dry_run_override)
-                if settings.enable_auto_post:
-                    if settings.auto_plan_daily:
-                        await _maybe_auto_plan_today(settings, storage, planner)
-                    pub_stats = await publisher.publish_due(dry_run=dry_run_override)
-                    if pub_stats.posts_published > 0 or pub_stats.posts_failed > 0:
-                        planner.render_queue_preview()
-            except ThreadsAuthError:
-                logger.exception(
-                    "Threads authentication failed. Stopping daemon until token is renewed."
-                )
-                raise
-            except Exception:
-                logger.exception("Unhandled error in daemon tick; will retry next interval")
+        try:
+            while not stop_event.is_set():
+                try:
+                    if settings.enable_auto_reply:
+                        await reply_worker.run_cycle(dry_run=dry_run_override)
+                    if settings.enable_auto_post:
+                        if settings.auto_plan_daily:
+                            await _maybe_auto_plan_today(settings, storage, planner)
+                        async with publish_lock:
+                            pub_stats = await publisher.publish_due(dry_run=dry_run_override)
+                        if pub_stats.posts_published > 0 or pub_stats.posts_failed > 0:
+                            planner.render_queue_preview()
+                except ThreadsAuthError:
+                    logger.exception(
+                        "Threads authentication failed. Stopping daemon until token is renewed."
+                    )
+                    raise
+                except Exception:
+                    logger.exception("Unhandled error in daemon tick; will retry next interval")
 
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=float(interval))
-            except TimeoutError:
-                continue
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=float(interval))
+                except TimeoutError:
+                    continue
+        finally:
+            stop_event.set()
+            if tg_task is not None:
+                try:
+                    await asyncio.wait_for(tg_task, timeout=10.0)
+                except TimeoutError:
+                    tg_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await tg_task
+            if tg_client is not None:
+                await tg_client.aclose()
         logger.info("Daemon stopped cleanly")
     return 0
 

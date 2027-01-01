@@ -71,13 +71,13 @@ from threads_bot.content_loader import load_topics
 s = Settings()
 if s.enable_auto_reply and not s.prompt_file_path.exists():
     raise FileNotFoundError(f"Missing reply prompt: {s.prompt_file_path}")
-if s.auto_plan_daily and not s.post_prompt_file_path.exists():
+if (s.auto_plan_daily or s.telegram_enabled()) and not s.post_prompt_file_path.exists():
     raise FileNotFoundError(f"Missing post prompt: {s.post_prompt_file_path}")
 topics = load_topics(s.content_dir)
 print(
     f"Config OK (model={s.openrouter_model}, dry_run={s.dry_run}, "
     f"auto_reply={s.enable_auto_reply}, auto_post={s.enable_auto_post}, "
-    f"auto_plan={s.auto_plan_daily}, topics={len(topics)})"
+    f"auto_plan={s.auto_plan_daily}, telegram={s.telegram_enabled()}, topics={len(topics)})"
 )
 PY
 

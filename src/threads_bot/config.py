@@ -78,6 +78,26 @@ class Settings(BaseSettings):
     post_prompt_file_path: Path = Path("prompts/post_system.txt")
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
+    # Optional Telegram Inbox (button-driven UI for adding & managing posts)
+    telegram_bot_token: SecretStr | None = None
+    telegram_admin_chat_id: int | None = None
+    telegram_poll_timeout_seconds: int = Field(default=25, ge=5, le=60)
+    telegram_api_base_url: str = "https://api.telegram.org"
+
+    @field_validator("telegram_bot_token", mode="before")
+    @classmethod
+    def _empty_token_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("telegram_admin_chat_id", mode="before")
+    @classmethod
+    def _empty_chat_id_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("timezone")
     @classmethod
     def validate_timezone(cls, value: str) -> str:
@@ -96,7 +116,24 @@ class Settings(BaseSettings):
         if self.posting_window_end_hour <= self.posting_window_start_hour:
             msg = "POSTING_WINDOW_END_HOUR must be > POSTING_WINDOW_START_HOUR"
             raise ValueError(msg)
+        has_tg_token = bool(
+            self.telegram_bot_token is not None
+            and self.telegram_bot_token.get_secret_value().strip()
+        )
+        if has_tg_token and self.telegram_admin_chat_id is None:
+            msg = "TELEGRAM_ADMIN_CHAT_ID must be set when TELEGRAM_BOT_TOKEN is configured"
+            raise ValueError(msg)
         return self
+
+    def telegram_enabled(self) -> bool:
+        return bool(
+            self.telegram_bot_token is not None
+            and self.telegram_bot_token.get_secret_value().strip()
+            and self.telegram_admin_chat_id is not None
+        )
+
+    def normalized_telegram_api_url(self) -> str:
+        return self.telegram_api_base_url.rstrip("/")
 
     def zoneinfo(self) -> ZoneInfo:
         return ZoneInfo(self.timezone)

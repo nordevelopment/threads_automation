@@ -14,6 +14,8 @@ from threads_bot.models import (
     ScheduledPostRecord,
     ScheduledPostStatus,
     StoredToken,
+    TelegramDraftRecord,
+    TelegramDraftStatus,
 )
 
 _SCHEMA_SQL = """
@@ -73,6 +75,32 @@ CREATE INDEX IF NOT EXISTS idx_scheduled_posts_status_time
     ON scheduled_posts(status, scheduled_at);
 CREATE INDEX IF NOT EXISTS idx_scheduled_posts_source_hash
     ON scheduled_posts(source_hash);
+
+CREATE TABLE IF NOT EXISTS bot_kv_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telegram_inbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    source_message_id INTEGER NOT NULL,
+    preview_message_id INTEGER,
+    raw_text TEXT NOT NULL,
+    parts_json TEXT NOT NULL,
+    topic_slug TEXT NOT NULL DEFAULT 'telegram_inbox',
+    angle TEXT NOT NULL DEFAULT 'short_insight',
+    language TEXT NOT NULL DEFAULT 'ru',
+    mode TEXT NOT NULL DEFAULT 'raw',
+    status TEXT NOT NULL DEFAULT 'pending',
+    scheduled_post_id INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_telegram_inbox_status
+    ON telegram_inbox(status, id);
 """
 
 
@@ -743,6 +771,173 @@ class Storage:
             return {str(row["topic_slug"]): int(row["cnt"]) for row in rows}
 
     # ------------------------------------------------------------------
+    # Key-value state & Telegram inbox
+    # ------------------------------------------------------------------
+
+    def get_kv(self, key: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM bot_kv_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+            return str(row["value"]) if row is not None else None
+
+    def set_kv(self, key: str, value: str) -> None:
+        now_iso = _to_iso(_utc_now())
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO bot_kv_state (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, now_iso),
+            )
+
+    def create_telegram_draft(
+        self,
+        *,
+        chat_id: int,
+        source_message_id: int,
+        raw_text: str,
+        parts: list[str],
+        language: str,
+        topic_slug: str = "telegram_inbox",
+        angle: str = "short_insight",
+    ) -> TelegramDraftRecord:
+        now_iso = _to_iso(_utc_now())
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO telegram_inbox (
+                    chat_id, source_message_id, preview_message_id, raw_text, parts_json,
+                    topic_slug, angle, language, mode, status, scheduled_post_id,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 'raw', ?, NULL, ?, ?)
+                """,
+                (
+                    chat_id,
+                    source_message_id,
+                    raw_text,
+                    json.dumps(parts, ensure_ascii=False),
+                    topic_slug,
+                    angle,
+                    language,
+                    TelegramDraftStatus.PENDING.value,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            draft_id = int(cursor.lastrowid or 0)
+            row = conn.execute(
+                "SELECT * FROM telegram_inbox WHERE id = ?",
+                (draft_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_telegram_draft(row)
+
+    def get_telegram_draft(self, draft_id: int) -> TelegramDraftRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM telegram_inbox WHERE id = ?",
+                (draft_id,),
+            ).fetchone()
+            return self._row_to_telegram_draft(row) if row is not None else None
+
+    def set_telegram_draft_preview_message(
+        self,
+        draft_id: int,
+        *,
+        preview_message_id: int,
+    ) -> None:
+        now_iso = _to_iso(_utc_now())
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE telegram_inbox
+                SET preview_message_id = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (preview_message_id, now_iso, draft_id),
+            )
+
+    def update_telegram_draft_ai_preview(
+        self,
+        draft_id: int,
+        *,
+        parts: list[str],
+        angle: str,
+        language: str,
+    ) -> TelegramDraftRecord | None:
+        now_iso = _to_iso(_utc_now())
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE telegram_inbox
+                SET parts_json = ?, angle = ?, language = ?, mode = 'ai', updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    json.dumps(parts, ensure_ascii=False),
+                    angle,
+                    language,
+                    now_iso,
+                    draft_id,
+                    TelegramDraftStatus.PENDING.value,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM telegram_inbox WHERE id = ?",
+                (draft_id,),
+            ).fetchone()
+            return self._row_to_telegram_draft(row) if row is not None else None
+
+    def mark_telegram_draft_committed(
+        self,
+        draft_id: int,
+        *,
+        scheduled_post_id: int,
+    ) -> bool:
+        now_iso = _to_iso(_utc_now())
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE telegram_inbox
+                SET status = ?, scheduled_post_id = ?, updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    TelegramDraftStatus.COMMITTED.value,
+                    scheduled_post_id,
+                    now_iso,
+                    draft_id,
+                    TelegramDraftStatus.PENDING.value,
+                ),
+            )
+            return cursor.rowcount > 0
+
+    def mark_telegram_draft_cancelled(self, draft_id: int) -> bool:
+        now_iso = _to_iso(_utc_now())
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE telegram_inbox
+                SET status = ?, updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    TelegramDraftStatus.CANCELLED.value,
+                    now_iso,
+                    draft_id,
+                    TelegramDraftStatus.PENDING.value,
+                ),
+            )
+            return cursor.rowcount > 0
+
+    # ------------------------------------------------------------------
     # Row mappers
     # ------------------------------------------------------------------
 
@@ -809,4 +1004,31 @@ class Storage:
             published_at=_from_iso(
                 str(row["published_at"]) if row["published_at"] is not None else None
             ),
+        )
+
+    def _row_to_telegram_draft(self, row: sqlite3.Row) -> TelegramDraftRecord:
+        created = _from_iso(str(row["created_at"]))
+        updated = _from_iso(str(row["updated_at"]))
+        assert created is not None
+        assert updated is not None
+        raw_parts = json.loads(str(row["parts_json"]))
+        return TelegramDraftRecord(
+            id=int(row["id"]),
+            chat_id=int(row["chat_id"]),
+            source_message_id=int(row["source_message_id"]),
+            preview_message_id=(
+                int(row["preview_message_id"]) if row["preview_message_id"] is not None else None
+            ),
+            raw_text=str(row["raw_text"]),
+            parts=[str(p) for p in raw_parts],
+            topic_slug=str(row["topic_slug"]),
+            angle=str(row["angle"]),
+            language=str(row["language"]),
+            mode=str(row["mode"]),
+            status=TelegramDraftStatus(str(row["status"])),
+            scheduled_post_id=(
+                int(row["scheduled_post_id"]) if row["scheduled_post_id"] is not None else None
+            ),
+            created_at=created,
+            updated_at=updated,
         )

@@ -23,6 +23,12 @@ class ScheduledPostStatus(StrEnum):
     FAILED = "failed"
 
 
+class TelegramDraftStatus(StrEnum):
+    PENDING = "pending"
+    COMMITTED = "committed"
+    CANCELLED = "cancelled"
+
+
 class PostKind(StrEnum):
     SINGLE = "single"
     THREAD = "thread"
@@ -231,3 +237,20 @@ class ScheduledPostRecord(BaseModel):
     created_at: datetime
     updated_at: datetime
     published_at: datetime | None = None
+
+
+class TelegramDraftRecord(BaseModel):
+    id: int
+    chat_id: int
+    source_message_id: int
+    preview_message_id: int | None = None
+    raw_text: str
+    parts: list[str]
+    topic_slug: str = "telegram_inbox"
+    angle: str = PostAngle.SHORT_INSIGHT.value
+    language: str = "ru"
+    mode: str = "raw"  # "raw" | "ai"
+    status: TelegramDraftStatus = TelegramDraftStatus.PENDING
+    scheduled_post_id: int | None = None
+    created_at: datetime
+    updated_at: datetime
