@@ -1,62 +1,70 @@
-# Threads Auto-Reply Bot
+# Threads Auto-Reply & Auto-Posting Bot
 
-Автономный Python-воркер для автоответов на комментарии под своими постами в Threads через официальный Threads API (`graph.threads.com/v1.0`) и OpenRouter.
+Автономный Python-воркер для `@nordeveloper` в Threads через официальный Threads API (`graph.threads.com/v1.0`) и OpenRouter.
 
 ## Возможности
-- Читает полные ветки комментариев (`/{post_id}/conversation`), восстанавливает контекст диалога (пост + цепочка родительских комментов).
-- Публикует ответы в 2 шага (`POST /me/threads` -> опрос статуса `FINISHED` -> `POST /me/threads_publish`) с восстановлением незавершенных контейнеров после рестарта.
-- Хранит состояние и 60-дневный токен в SQLite (WAL) и автоматически обновляет токен через `th_refresh_token`.
-- Защиты: пропуск своих комментов, пропуск веток с уже данным ответом в Threads, лимит глубины диалога (`MAX_BOT_REPLIES_PER_BRANCH`), контроль квоты API, `[SKIP]` для спама/мусора, `DRY_RUN=true` по умолчанию.
+- **Автоответы на комментарии:** читает полные ветки (`/{post_id}/conversation`), восстанавливает контекст диалога, фильтрует спам (`[SKIP]`), не отвечает на свои и уже отвеченные комменты, держит лимит глубины диалога.
+- **Автопостинг по темам и черновикам:**
+  - Папки категорий в `content/<topic>/` (`_topic.md` + любые `.md`/`.txt` черновики внутри).
+  - Генерация дневной пачки (`plan-day`): сначала забирает свежие черновики (и переносит использованные в `_used/`), остаток добивает генерацией по темам с миксом форматов (одиночные посты + короткие ветки на 2-3 сообщения), миксом RU/EN и памятью последних 40 постов против повторов.
+  - Очередь в SQLite + превью в `data/queue_preview.md`, можно отменить или перегенерировать любой пост до публикации.
+  - Публикация в активном окне часов (`09:00-22:00`, `Asia/Yerevan`) со случайным джиттером и crash-recovery даже посередине ветки из 3 сообщений.
+- **Автообновление токена:** 60-дневный токен хранится в SQLite и сам продлевается через `th_refresh_token`.
 
-## 1. Настройка Meta for Developers (без App Review для своего аккаунта)
-1. Создай приложение на https://developers.facebook.com -> кейс **Access the Threads API**.
-2. Включи scopes: `threads_basic`, `threads_content_publish`, `threads_read_replies`, `threads_manage_replies`.
-3. В **App roles -> Roles** добавь свой Threads-аккаунт как **Threads Tester** и прими приглашение в Threads (**Settings -> Website permissions -> Invites**).
-4. Убедись, что профиль Threads публичный.
-5. Получи начальный токен (через Threads User Token Generator в кабинете или OAuth flow) и скопируй **Threads App Secret**.
+## Структура тем и черновиков (`content/`)
+Каждая подпапка в `content/` это тема (категория):
+- `_topic.md`: настройки темы (`name`, `language: ru|en|mix`, `enabled: true|false`, `weight: 1-10`) и описание, о чем писать.
+- Любой другой `.md` или `.txt` файл внутри папки: **черновик** (1 файл = 1 идея/заметка). После попадания в очередь файл переносится в `content/<topic>/_used/`.
 
-## 2. Локальная установка
-```powershell
-uv sync
-Copy-Item .env.example .env
-```
-Заполни в `.env`:
-- `THREADS_APP_SECRET`
-- `OPENROUTER_API_KEY`
-- (опционально) `THREADS_ACCESS_TOKEN`, если сразу вставляешь уже полученный 60-дневный токен
+## Команды CLI
 
-Если у тебя 1-часовой short-lived токен, обменяй его на 60-дневный и сохрани в SQLite:
-```powershell
-uv run threads-bot auth-exchange
-```
-
-Проверь токен и квоту:
+### Авторизация и статус
 ```powershell
 uv run threads-bot token-status
+uv run threads-bot auth-exchange   # если нужен обмен 1-часового токена на 60-дневный
 ```
 
-## 3. Первый запуск (безопасный чеклист)
-1. Пометь все старые комменты как обработанные, чтобы бот не начал отвечать на прошлую неделю:
-   ```powershell
-   uv run threads-bot seed
-   ```
-2. Проверь генерацию ответов в холостом режиме (ничего не публикуется):
-   ```powershell
-   uv run threads-bot run-once --dry-run
-   ```
-3. Подкрути тон и правила в `prompts/reply_system.txt`.
-4. Запусти реальный проход:
-   ```powershell
-   uv run threads-bot run-once --live
-   ```
+### Автопостинг (генерация пачки, просмотр, публикация)
+```powershell
+# Посмотреть все темы и сколько свежих черновиков лежит в папках
+uv run threads-bot topics
 
-## 4. Деплой на Linux VPS (`systemd`)
+# Сгенерировать пачку постов на сегодня (или --date tomorrow, --count 6, --topic crm_dev)
+uv run threads-bot plan-day --count 6
+
+# Посмотреть очередь в терминале (и обновить data/queue_preview.md)
+uv run threads-bot queue
+
+# Перегенерировать или отменить конкретный пост из очереди
+uv run threads-bot queue-regen 3
+uv run threads-bot queue-cancel 4
+
+# Проверить публикацию по расписанию в холостую / в боевую
+uv run threads-bot publish-due --dry-run
+uv run threads-bot publish-due --live
+
+# Опубликовать конкретный пост #1 прямо сейчас (не дожидаясь времени)
+uv run threads-bot publish-due --post-id 1 --live
+```
+
+### Автоответы и фоновый демон
+```powershell
+uv run threads-bot seed
+uv run threads-bot run-once --dry-run
+uv run threads-bot run-once --live
+
+# Постоянный воркер (крутит и автоответы, и публикацию по расписанию)
+uv run threads-bot daemon --live
+```
+Если выставить `AUTO_PLAN_DAILY=true` в `.env`, демон утром сам сгенерирует дневную пачку, если на сегодня еще ничего не запланировано.
+
+## Деплой на Linux VPS (`systemd`)
 ```bash
 git clone <repo> /opt/threads_automation
 cd /opt/threads_automation
 uv sync --no-dev
 cp .env.example .env
-# заполнить .env, выставить DRY_RUN=false после проверки
+# заполнить .env, выставить DRY_RUN=false после тестов
 .venv/bin/threads-bot seed
 sudo cp deploy/threads-bot.service /etc/systemd/system/
 sudo systemctl daemon-reload

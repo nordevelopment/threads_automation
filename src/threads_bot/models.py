@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
+from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -12,6 +13,28 @@ class ReplyStatus(StrEnum):
     PUBLISHED = "published"
     SKIPPED = "skipped"
     FAILED = "failed"
+
+
+class ScheduledPostStatus(StrEnum):
+    QUEUED = "queued"
+    PUBLISHING = "publishing"
+    PUBLISHED = "published"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
+
+
+class PostKind(StrEnum):
+    SINGLE = "single"
+    THREAD = "thread"
+
+
+class PostAngle(StrEnum):
+    SHORT_INSIGHT = "short_insight"
+    ENGAGING_QUESTION = "engaging_question"
+    CASE_OR_MISTAKE = "case_or_mistake"
+    PRACTICAL_TIP = "practical_tip"
+    OPINION_TAKE = "opinion_take"
+    MINI_GUIDE = "mini_guide"
 
 
 class ContainerStatus(StrEnum):
@@ -101,6 +124,10 @@ class PublishingLimit(BaseModel):
     def reply_remaining(self) -> int:
         return max(0, self.reply_quota_total - self.reply_quota_usage)
 
+    @property
+    def post_remaining(self) -> int:
+        return max(0, self.post_quota_total - self.post_quota_usage)
+
 
 class ContainerStatusResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -151,3 +178,56 @@ class ReplyDecision(BaseModel):
     should_reply: bool
     reply_text: str | None = None
     skip_reason: str | None = None
+
+
+class TopicDraft(BaseModel):
+    topic_slug: str
+    file_path: Path
+    relative_path: str
+    title: str
+    content: str
+    content_hash: str
+    is_ready: bool = False
+    ready_parts: list[str] = Field(default_factory=list)
+    ready_angle: str | None = None
+    ready_language: str | None = None
+
+
+class TopicCategory(BaseModel):
+    slug: str
+    name: str
+    language: str = "mix"
+    enabled: bool = True
+    weight: int = Field(default=1, ge=1, le=10)
+    description: str = ""
+    drafts: list[TopicDraft] = Field(default_factory=list)
+
+
+class GeneratedPost(BaseModel):
+    kind: PostKind
+    parts: list[str] = Field(min_length=1, max_length=3)
+    angle: PostAngle
+    language: str
+
+
+class ScheduledPostRecord(BaseModel):
+    id: int
+    topic_slug: str
+    source_type: str  # "draft" | "topic"
+    source_ref: str | None = None
+    source_hash: str | None = None
+    source_text: str | None = None
+    kind: PostKind
+    angle: str
+    language: str
+    parts: list[str]
+    status: ScheduledPostStatus
+    scheduled_at: datetime
+    pending_container_id: str | None = None
+    pending_part_index: int | None = None
+    published_part_ids: list[str] = Field(default_factory=list)
+    error_message: str | None = None
+    attempts: int = 0
+    created_at: datetime
+    updated_at: datetime
+    published_at: datetime | None = None

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -29,10 +30,19 @@ class Settings(BaseSettings):
     openrouter_site_url: str = ""
     openrouter_app_name: str = "threads-automation"
     openrouter_temperature: float = Field(default=0.7, ge=0.0, le=2.0)
-    openrouter_max_tokens: int = Field(default=220, ge=32, le=1000)
+    openrouter_max_tokens: int = Field(default=220, ge=32, le=2000)
+    openrouter_post_max_tokens: int = Field(default=900, ge=128, le=4000)
+    openrouter_reasoning_effort: Literal[
+        "", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max"
+    ] = ""
 
-    # Worker behavior & guardrails
+    # Feature toggles for daemon mode
     dry_run: bool = True
+    enable_auto_reply: bool = True
+    enable_auto_post: bool = True
+    auto_plan_daily: bool = False
+
+    # Auto-reply worker guardrails
     poll_interval_seconds: int = Field(default=180, ge=15)
     posts_lookback_limit: int = Field(default=15, ge=1, le=100)
     posts_max_age_days: int = Field(default=14, ge=1, le=365)
@@ -47,17 +57,49 @@ class Settings(BaseSettings):
     token_refresh_threshold_days: int = Field(default=30, ge=1, le=55)
     max_publish_attempts: int = Field(default=3, ge=1, le=10)
 
+    # Auto-posting planner & scheduler
+    timezone: str = "Asia/Yerevan"
+    posting_window_start_hour: int = Field(default=9, ge=0, le=23)
+    posting_window_end_hour: int = Field(default=22, ge=1, le=24)
+    max_posts_per_day: int = Field(default=8, ge=1, le=30)
+    min_post_interval_minutes: int = Field(default=75, ge=10, le=720)
+    min_publish_cooldown_minutes: int = Field(default=10, ge=0, le=720)
+    post_jitter_minutes: int = Field(default=15, ge=0, le=60)
+    thread_chain_ratio: float = Field(default=0.25, ge=0.0, le=1.0)
+    thread_part_delay_seconds: int = Field(default=12, ge=0, le=120)
+    recent_posts_memory_limit: int = Field(default=40, ge=5, le=200)
+    post_quota_safety_buffer: int = Field(default=10, ge=0)
+
     # Paths & logging
     database_path: Path = Path("data/threads_bot.db")
+    queue_preview_path: Path = Path("data/queue_preview.md")
+    content_dir: Path = Path("content")
     prompt_file_path: Path = Path("prompts/reply_system.txt")
+    post_prompt_file_path: Path = Path("prompts/post_system.txt")
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as exc:
+            msg = f"Invalid IANA timezone: {value}"
+            raise ValueError(msg) from exc
+        return value
+
     @model_validator(mode="after")
-    def validate_delay_bounds(self) -> Settings:
+    def validate_bounds(self) -> Settings:
         if self.reply_max_delay_seconds < self.reply_min_delay_seconds:
             msg = "REPLY_MAX_DELAY_SECONDS must be >= REPLY_MIN_DELAY_SECONDS"
             raise ValueError(msg)
+        if self.posting_window_end_hour <= self.posting_window_start_hour:
+            msg = "POSTING_WINDOW_END_HOUR must be > POSTING_WINDOW_START_HOUR"
+            raise ValueError(msg)
         return self
+
+    def zoneinfo(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone)
 
     def normalized_threads_api_url(self) -> str:
         return self.threads_api_base_url.rstrip("/")

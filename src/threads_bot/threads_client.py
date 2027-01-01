@@ -156,6 +156,27 @@ class ThreadsClient:
             post_quota_total=item.config.quota_total if item.config else 250,
         )
 
+    async def create_text_container(
+        self,
+        access_token: str,
+        *,
+        text: str,
+        reply_to_id: str | None = None,
+    ) -> str:
+        form_data: dict[str, str] = {
+            "media_type": "TEXT",
+            "text": text,
+        }
+        if reply_to_id is not None:
+            form_data["reply_to_id"] = reply_to_id
+        data = await self._request_json(
+            "POST",
+            f"{self._api_base_url}/me/threads",
+            access_token=access_token,
+            form_data=form_data,
+        )
+        return ThreadsIdRef.model_validate(data).id
+
     async def create_reply_container(
         self,
         access_token: str,
@@ -163,17 +184,11 @@ class ThreadsClient:
         text: str,
         reply_to_id: str,
     ) -> str:
-        data = await self._request_json(
-            "POST",
-            f"{self._api_base_url}/me/threads",
-            access_token=access_token,
-            form_data={
-                "media_type": "TEXT",
-                "text": text,
-                "reply_to_id": reply_to_id,
-            },
+        return await self.create_text_container(
+            access_token,
+            text=text,
+            reply_to_id=reply_to_id,
         )
-        return ThreadsIdRef.model_validate(data).id
 
     async def get_container_status(
         self,

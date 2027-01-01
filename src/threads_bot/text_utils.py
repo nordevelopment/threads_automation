@@ -29,8 +29,10 @@ def sanitize_reply_text(raw: str) -> str:
         (text[0] == '"' and text[-1] == '"') or (text[0] == "'" and text[-1] == "'")
     ):
         text = text[1:-1].strip()
-    # Replace em dashes with natural punctuation.
+    # Replace em dashes and typographic quotes that scream AI-generated text.
     text = _EM_DASH_PATTERN.sub(", ", text)
+    text = text.replace("\u00ab", '"').replace("\u00bb", '"')
+    text = text.replace("\u201c", '"').replace("\u201d", '"')
     # Collapse excessive blank lines while preserving intentional paragraph breaks.
     lines = [line.strip() for line in text.splitlines()]
     collapsed: list[str] = []

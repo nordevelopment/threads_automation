@@ -5,9 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/threads_automation
-EnvironmentFile=/opt/threads_automation/.env
-ExecStart=/opt/threads_automation/.venv/bin/threads-bot daemon
+WorkingDirectory=/var/www/threads_automation
+EnvironmentFile=/var/www/threads_automation/.env
+ExecStart=/var/www/threads_automation/.venv/bin/threads-bot daemon
 Restart=on-failure
 RestartSec=15
 TimeoutStopSec=30
